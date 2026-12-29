@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Solo questo sito e il server dei modelli: blocca le statistiche d'uso che MediaPipe manda a Google. -->
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self' data: blob: https://storage.googleapis.com">
+<title>Chitarra in aria</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; overflow: hidden; background: #0c0d0f; color: #eee; font: 16px/1.5 system-ui, sans-serif; }
+  canvas { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+  #start { position: fixed; inset: 0; display: grid; place-content: center; padding: 24px; }
+  #start[hidden] { display: none; }
+  #start div { max-width: 460px; }
+  h1 { margin: 0 0 8px; font-size: 32px; }
+  li { margin: 6px 0; }
+  button { font: inherit; color: #0c0d0f; background: #ffe27a; border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: wait; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  #clear { position: fixed; left: 16px; bottom: 16px; }
+  #panel { position: fixed; right: 0; bottom: 0; width: 410px; max-width: 100vw; margin: 0; padding: 8px 12px; background: #000c; border: 1px solid #555; font: 12px/1.55 ui-monospace, Consolas, monospace; white-space: pre; overflow: hidden; }
+</style>
+</head>
+<body>
+<canvas id="canvas" role="img" aria-label="Webcam con le mani tracciate e le corde sospese"></canvas>
+<pre id="panel" aria-hidden="true" hidden></pre>
+<button id="clear" hidden>Cancella corde</button>
+<main id="start"><div>
+  <h1>Chitarra in aria</h1>
+  <ol>
+    <li>Unisci pollice e indice di <b>entrambe</b> le mani: nasce una corda.</li>
+    <li>Apri le dita: la corda resta sospesa. Più è lunga, più è grave.</li>
+    <li>Attraversala con la punta dell'indice o del medio per suonarla. Più veloce = più forte.</li>
+    <li>Pizzica un'estremità per spostarla e riaccordarla. Se la accorci fino a chiuderla, sparisce.</li>
+    <li>Sorridi: finché sorridi, tutte le corde suonano a ripetizione.</li>
+    <li>Chiudi entrambi gli occhi per mezzo secondo: cancelli tutte le corde.</li>
+  </ol>
+  <button id="go">Accendi la webcam</button>
+  <p id="status" role="status">Il video viene elaborato qui sul tuo computer e non viene inviato a nessuno.</p>
+</div></main>
+
+<script src="core.js"></script>
+<script>
+// ---- Valori da ritoccare se con la tua webcam qualcosa scatta troppo o troppo poco ----
+const PINCH_ON = 0.25;   // distanza pollice-indice / grandezza della mano: sotto = dita unite
+const PINCH_OFF = 0.4;   // sopra = dita aperte. Più alta di PINCH_ON per non "sfarfallare" sul confine
+const GRAB = 0.05;       // quanto vicino a un'estremità devi pizzicare per afferrarla
+const MIN_LENGTH = 0.08; // una corda lasciata più corta di così sparisce
+const MIN_SPEED = 0.4;   // sotto questa velocità il dito non suona (filtra il tremolio del tracking)
+const MAX_SPEED = 3.5;   // velocità che dà il volume massimo
+const LOST_MS = 250;     // per quanto ricordare una mano sparita (nei gesti veloci l'immagine è mossa)
+const REPEAT_MS = 80;    // indice e medio sulla stessa corda entro questo tempo = un colpo solo
+const SMILE_ON = 0.5;    // punteggio del sorriso (0..1): sopra, le corde partono a ripetizione
+const SMILE_OFF = 0.35;  // sotto si fermano. Più bassa di SMILE_ON per non "sfarfallare" sul confine
+const SMILE_EVERY = 400; // millisecondi tra una ripetizione e l'altra
+const SMILE_POWER = 0.6; // forza dei colpi dati dal sorriso (0..1)
+const EYE_CLOSED = 0.4;  // punteggio di chiusura (0..1) oltre il quale un occhio conta come chiuso
+const EYES_MS = 500;     // per quanto tenerli chiusi: un battito di ciglia è più breve e non deve cancellare nulla
+// GRAB, MIN_LENGTH e le velocità sono in larghezze del video (velocità: larghezze al secondo).
+
+// I 21 punti di MediaPipe: 0 = polso, 4 = punta pollice, 8 = punta indice, 9 = nocca del medio, 12 = punta medio.
+const WRIST = 0, THUMB = 4, INDEX = 8, KNUCKLE = 9, MIDDLE = 12;
+
+const $ = id => document.getElementById(id);
+const canvas = $('canvas'), ctx = canvas.getContext('2d');
+const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true });
+
+let landmarker, faceLandmarker, bones, audio, out;
+let smile = null, smiling = false, nextStrum = 0, images = 0; // smile: punteggio, null = nessun viso
+let eyes = null, closedSince = null; // eyes: chiusura [sinistro, destro], null = nessun viso
+let hands = [];      // { pts, at, seen, pinch, hold: { string, end } | null, quiet, logged }
+let strings = [];    // { a, b, hit: { t, u, power } | null, mute }
+let sparks = [];
+let log = [];
+let lastVideoTime = -1, lastDraw = 0, fps = 0, trackMs = 0;
+
+// ---- Avvio ----
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('status').textContent = 'Preparo webcam e modelli… la prima volta ci mette qualche secondo.';
+  try {
+    audio ??= new AudioContext(); // va creato dentro un click, altrimenti il browser lo tiene muto
+    out ??= new DynamicsCompressorNode(audio); // più corde insieme non distorcono
+    out.connect(audio.destination);
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
+    await video.play();
+
+    const mediapipe = '/node_modules/@mediapipe/tasks-vision';
+    const { FilesetResolver, HandLandmarker, FaceLandmarker } = await import(mediapipe + '/vision_bundle.mjs');
+    bones = HandLandmarker.HAND_CONNECTIONS;
+    const engine = await FilesetResolver.forVisionTasks(mediapipe + '/wasm');
+    const model = name => ({
+      modelAssetPath: `https://storage.googleapis.com/mediapipe-models/${name}/${name}/float16/1/${name}.task`,
+      delegate: 'GPU',
+    });
+    landmarker = await HandLandmarker.createFromOptions(engine, {
+      baseOptions: model('hand_landmarker'), runningMode: 'VIDEO', numHands: 2,
+    });
+    faceLandmarker = await FaceLandmarker.createFromOptions(engine, {
+      baseOptions: model('face_landmarker'), runningMode: 'VIDEO', outputFaceBlendshapes: true,
+    });
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    $('start').hidden = true;
+    $('panel').hidden = $('clear').hidden = false;
+    requestAnimationFrame(frame);
+  } catch (e) {
+    console.error(e);
+    video.srcObject?.getTracks().forEach(t => t.stop());
+    $('status').textContent =
+      e.name === 'NotAllowedError' ? 'Permesso webcam negato: consentilo dall\'icona nella barra degli indirizzi e riprova.' :
+      e.name === 'NotFoundError' ? 'Nessuna webcam trovata.' :
+      e.name === 'NotReadableError' ? 'La webcam è occupata da un altro programma: chiudilo e riprova.' :
+      'Non sono riuscito a partire (serve internet per scaricare i modelli): ' + e.message;
+    $('go').disabled = false;
+  }
+};
+$('clear').onclick = clearStrings;
+
+function clearStrings() {
+  strings.forEach(s => s.mute?.());
+  strings = []; // le mani che ne tenevano una restano "occupate" finché non si aprono, o ne nascerebbe subito un'altra
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (video.currentTime !== lastVideoTime) { // lo schermo va più veloce della webcam: ogni immagine una volta sola
+    if (lastVideoTime >= 0) fps += 0.1 * (1 / (video.currentTime - lastVideoTime) - fps);
+    lastVideoTime = video.currentTime;
+    track(now);
+    if (images++ % 5 === 0) checkFace(now); // il viso cambia piano: così non rallenta le mani
+    drawPanel();
+  }
+  if (smiling && now >= nextStrum) {
+    nextStrum = now + SMILE_EVERY;
+    for (const s of strings) strike(s, 0.3, SMILE_POWER, now);
+  }
+  draw(now);
+}
+
+// Una sola rete per tutto il viso: sorriso e occhi escono dallo stesso risultato.
+function checkFace(now) {
+  const { faceBlendshapes: [face] } = faceLandmarker.detectForVideo(video, now);
+  const score = name => face.categories.find(c => c.categoryName === name).score;
+  smile = face ? (score('mouthSmileLeft') + score('mouthSmileRight')) / 2 : null;
+  eyes = face ? [score('eyeBlinkLeft'), score('eyeBlinkRight')] : null;
+
+  const was = smiling;
+  smiling = smile > (was ? SMILE_OFF : SMILE_ON);
+  if (smiling !== was) note(smiling ? `sorriso ${smile.toFixed(2)}` : 'sorriso finito', smiling ? 'corde a ripetizione' : 'stop', 330);
+
+  closedSince = eyes?.every(e => e > EYE_CLOSED) ? closedSince ?? now : null;
+  if (closedSince !== null && now - closedSince >= EYES_MS && strings.length) {
+    clearStrings();
+    note('occhi chiusi', 'corde cancellate', 0);
+  }
+}
+
+// ---- Dalle immagini ai gesti ----
+function track(now) {
+  const t0 = performance.now();
+  const { landmarks } = landmarker.detectForVideo(video, now);
+  trackMs += 0.1 * (performance.now() - t0 - trackMs);
+
+  // Da coordinate 0..1 a pixel, specchiate come il video.
+  const found = landmarks.map(pts => pts.map(p => ({ x: (1 - p.x) * canvas.width, y: p.y * canvas.height })));
+  const match = matchHands(hands.map(h => h.pts[WRIST]), found.map(pts => pts[WRIST]), canvas.width * 0.3);
+  const known = hands;
+  hands = [...known];
+  found.forEach((pts, i) => {
+    let h = known[match[i]];
+    if (!h) hands.push(h = { pts, seen: now, pinch: false, hold: null, quiet: 0, logged: 0 });
+    updateHand(h, pts, now);
+  });
+  hands.filter(h => now - h.seen > LOST_MS && h.pinch).forEach(h => letGo(h, now));
+  hands = hands.filter(h => now - h.seen <= LOST_MS);
+
+  const free = hands.filter(h => h.pinch && !h.hold);
+  if (free.length === 2) {
+    const s = { a: free[0].at, b: free[1].at, hit: null };
+    strings.push(s);
+    free[0].hold = { string: s, end: 'a' };
+    free[1].hold = { string: s, end: 'b' };
+    note('due mani pizzicano', 'nasce una corda', 190);
+  }
+}
+
+function updateHand(h, pts, now) {
+  const before = h.pts, seconds = (now - h.seen) / 1000;
+  h.pts = pts;
+  h.seen = now;
+
+  // Divisa per la grandezza della mano, la distanza non dipende da quanto sei lontano dalla webcam.
+  const gap = dist(pts[THUMB], pts[INDEX]) / dist(pts[WRIST], pts[KNUCKLE]);
+  const middle = mix(pts[THUMB], pts[INDEX], 0.5);
+  const was = h.pinch;
+  h.pinch = gap < (was ? PINCH_OFF : PINCH_ON);
+
+  if (h.pinch && !was) {
+    h.at = middle;
+    h.hold = nearestEnd(middle);
+    note(`dita unite, gap ${gap.toFixed(2)}`, h.hold ? 'afferra corda' : 'pizzico', 190);
+  } else if (h.pinch) {
+    h.at = mix(h.at, middle, 0.5); // smorza il tremolio
+  } else if (was) {
+    letGo(h, now);
+  } else if (now > h.quiet && seconds > 0) {
+    for (const tip of [INDEX, MIDDLE])
+      pluckAcross(before[tip], pts[tip], dist(before[tip], pts[tip]) / canvas.width / seconds, now);
+  }
+  if (h.hold) h.hold.string[h.hold.end] = h.at;
+
+  if (now - h.logged > 500) {
+    h.logged = now;
+    note(`indice ${(pts[INDEX].x / canvas.width).toFixed(3)}, ${(pts[INDEX].y / canvas.height).toFixed(3)}`, `gap ${gap.toFixed(2)}`);
+  }
+}
+
+function nearestEnd(p) {
+  const held = hands.map(h => h.hold).filter(Boolean);
+  return strings.flatMap(string => ['a', 'b'].map(end => ({ string, end })))
+    .filter(e => !held.some(o => o.string === e.string && o.end === e.end))
+    .filter(e => dist(p, e.string[e.end]) < GRAB * canvas.width)
+    .sort((e, f) => dist(p, e.string[e.end]) - dist(p, f.string[f.end]))[0] ?? null;
+}
+
+function letGo(h, now) {
+  const s = h.hold?.string;
+  h.pinch = false;
+  h.hold = null;
+  h.quiet = now + 250; // aprendo le dita l'indice parte proprio dalla corda: non è una pennata
+  if (!strings.includes(s) || hands.some(o => o.hold?.string === s)) return; // cancellata, o l'altra mano la tiene ancora
+  if (lengthOf(s) < MIN_LENGTH) {
+    s.mute?.();
+    strings = strings.filter(o => o !== s);
+    note('lasciata troppo corta', 'corda eliminata', 0);
+  } else {
+    const n = noteFor(lengthOf(s));
+    note(`lasciata, ${Math.round(dist(s.a, s.b))} px`, `corda ${strings.indexOf(s) + 1} = ${n.name}`, n.hue);
+  }
+}
+
+function pluckAcross(from, to, speed, now) {
+  if (speed < MIN_SPEED) return;
+  const power = Math.min(1, (speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED));
+  for (const s of strings) {
+    const u = crossing(from, to, s.a, s.b);
+    if (u === null || (s.hit && now - s.hit.t < REPEAT_MS)) continue;
+    const n = strike(s, u, power, now);
+    note(`colpo ${Math.round(speed * canvas.width)} px/s`, `suona ${n.name}`, n.hue);
+  }
+}
+
+// Fa suonare, vibrare e brillare la corda, colpita nel punto u (0..1). Restituisce la nota.
+function strike(s, u, power, now) {
+  const n = noteFor(lengthOf(s));
+  play(s, n, power);
+  s.hit = { t: now, u, power };
+  for (let i = 0; i < 15 + 35 * power; i++)
+    sparks.push({ ...mix(s.a, s.b, Math.random()), vx: (Math.random() - 0.5) * 160, vy: (Math.random() - 0.6) * 260, life: 1 });
+  return n;
+}
+
+// ---- Suono ----
+function play(s, n, power) {
+  s.mute?.(); // una corda vera non può suonare due volte insieme
+  const samples = pluckSamples(n.freq, audio.sampleRate, 0.15 + 0.85 * power);
+  const buffer = audio.createBuffer(1, samples.length, audio.sampleRate);
+  buffer.copyToChannel(samples, 0);
+  const source = new AudioBufferSourceNode(audio, { buffer });
+  const volume = new GainNode(audio, { gain: 0.15 + 0.65 * power });
+  source.connect(volume).connect(out);
+  source.start();
+  s.mute = () => {
+    volume.gain.setTargetAtTime(0, audio.currentTime, 0.01); // spegnere di colpo farebbe "clic"
+    source.stop(audio.currentTime + 0.1);
+  };
+}
+
+// ---- Disegno ----
+function draw(now) {
+  const W = canvas.width, H = canvas.height, px = W / 960;
+  const dt = Math.min(0.1, (now - lastDraw) / 1000);
+  lastDraw = now;
+
+  ctx.setTransform(-1, 0, 0, 1, W, 0); // specchio
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.lineCap = ctx.lineJoin = 'round';
+
+  for (const { pts } of hands) {
+    ctx.strokeStyle = '#ff1e1e';
+    ctx.lineWidth = 2.5 * px;
+    ctx.beginPath();
+    for (const { start, end } of bones) { ctx.moveTo(pts[start].x, pts[start].y); ctx.lineTo(pts[end].x, pts[end].y); }
+    ctx.stroke();
+    ctx.fillStyle = '#5bff2e';
+    for (const p of pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 4.5 * px, 0, 7); ctx.fill(); }
+  }
+
+  for (const s of strings) drawString(s, now, px);
+
+  sparks = sparks.filter(p => (p.life -= dt * 1.4) > 0);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.5 * px;
+  for (const p of sparks) {
+    p.vy += 300 * dt;
+    p.x += p.vx * dt * px;
+    p.y += p.vy * dt * px;
+    ctx.globalAlpha = p.life;
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.02 * px, p.y - p.vy * 0.02 * px); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawString(s, now, px) {
+  const { a, b } = s, length = dist(a, b) || 1;
+  const nx = -(b.y - a.y) / length, ny = (b.x - a.x) / length; // direzione perpendicolare alla corda
+  const n = noteFor(lengthOf(s));
+  const t = s.hit ? (now - s.hit.t) / 1000 : Infinity;
+  const energy = s.hit ? (0.3 + 0.7 * s.hit.power) * Math.exp(-2 * t) : 0;
+
+  // Somma delle prime 4 armoniche di una corda pizzicata nel punto u, rallentata per vederla.
+  const wave = late => {
+    ctx.beginPath();
+    for (let i = 0; i <= 40; i++) {
+      let y = 0;
+      if (energy > 0.005) for (let k = 1; k <= 4; k++)
+        y += Math.sin(k * Math.PI * s.hit.u) / k ** 2 * Math.sin(k * Math.PI * i / 40) * Math.cos(2 * Math.PI * 5 * k * (t - late));
+      y *= energy * length * 0.07;
+      const p = mix(a, b, i / 40);
+      ctx.lineTo(p.x + nx * y, p.y + ny * y);
+    }
+    ctx.stroke();
+  };
+  const line = (width, color, late = 0) => { ctx.lineWidth = width * px; ctx.strokeStyle = color; wave(late); };
+
+  ctx.globalCompositeOperation = 'lighter'; // la luce si somma, come un neon
+  line(8 + 16 * energy, `hsl(${n.hue} 90% 60% / ${0.15 + 0.3 * energy})`);
+  line(4 + 5 * energy, `hsl(${n.hue} 95% 65% / .6)`);
+  if (energy > 0.02) for (const late of [0.03, 0.06, 0.09]) line(1, 'rgb(255 255 255 / .4)', late);
+  ctx.globalCompositeOperation = 'source-over';
+  line(2, '#fff');
+
+  ctx.lineWidth = 2 * px;
+  ctx.beginPath();
+  for (const p of [a, b]) { ctx.moveTo(p.x - nx * 8 * px, p.y - ny * 8 * px); ctx.lineTo(p.x + nx * 8 * px, p.y + ny * 8 * px); }
+  ctx.stroke();
+
+  if (t < 1 || hands.some(h => h.hold?.string === s)) {
+    const p = mix(a, b, 0.5);
+    ctx.font = `bold ${18 * px}px ui-monospace, Consolas, monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(n.name, p.x, p.y - 18 * px);
+  }
+}
+
+function note(left, right, hue) {
+  log.unshift({ left, right, color: hue === undefined ? '#777' : `hsl(${hue} 80% 70%)` });
+  log.length = Math.min(log.length, 9);
+}
+
+function drawPanel() {
+  $('panel').innerHTML = // solo testo generato qui sopra, niente input esterno
+    `tracking live${`${Math.round(fps)} fps  ${Math.round(trackMs)} ms`.padStart(40)}\n` +
+    `<span style="color:#ffd966">mani ${hands.length}   punti ${hands.length * 21}   corde ${strings.length}\n` +
+    `sorriso ${smile?.toFixed(2) ?? '–'}   occhio sx ${eyeText(0)}   dx ${eyeText(1)}</span>\n` +
+    log.map(l => `<span style="color:${l.color}">&gt; ${l.left.padEnd(28)}</span>→ ${l.right}`).join('\n');
+}
+
+function eyeText(i) { return eyes ? `${eyes[i].toFixed(2)} ${eyes[i] > EYE_CLOSED ? 'chiuso' : 'aperto'}` : '–'; }
+function mix(p, q, k) { return { x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k }; }
+function lengthOf(s) { return dist(s.a, s.b) / canvas.width; }
+</script>
+</body>
+</html>
