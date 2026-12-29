@@ -8,6 +8,8 @@ const NOTES = Array.from({ length: 24 }, (_, i) => {
   const midi = 12 * (octave + 1) + semitone;
   return { name: letter + octave, freq: 440 * 2 ** ((midi - 69) / 12), hue };
 });
+// Eccezione: la corda lunga come un G3 non suona, abbaia.
+Object.assign(NOTES.find(n => n.name === 'G3'), { name: 'BAU', bark: true });
 
 // Lunghezze come frazione della larghezza del video, misurate sui fotogrammi del reel.
 const LONGEST = 0.78, SHORTEST = 0.145;
@@ -70,4 +72,39 @@ function pluckSamples(freq, sampleRate, brightness, seconds = 3) {
   return y;
 }
 
-if (typeof module !== 'undefined') module.exports = { NOTES, noteFor, crossing, matchHands, pluckSamples };
+// Abbaio con il modello "sorgente-filtro", usato per sintetizzare i versi degli animali: le corde vocali
+// fanno un ronzio, la bocca che si apre e si richiude ("b-A-u") lo colora con le sue risonanze.
+// Valori di partenza da soundgen (R), poi affinati finché la rete YAMNet ha riconosciuto un cane.
+const MOUTH = [ // per ogni risonanza: Hz a bocca chiusa, Hz a bocca aperta, larghezza in Hz, volume
+  [710, 1710, 115, 1.1],
+  [1460, 2800, 115, 0.66],
+  [5460, 6790, 530, 0.4],
+];
+
+function barkSamples(sampleRate, seconds = 0.19) {
+  const y = new Float32Array(Math.round(sampleRate * seconds));
+  const last = MOUTH.map(() => [0, 0]); // gli ultimi due valori usciti da ogni risonanza
+  let phase = 0, wobble = 1, peak = 0;
+  for (let i = 0; i < y.length; i++) {
+    const t = i / y.length;
+    const opening = t < 0.34;
+    const open = opening ? Math.sin(Math.PI / 2 * t / 0.34) : Math.cos(Math.PI / 2 * (t - 0.34) / 0.66); // bocca: 0 → 1 → 0
+
+    phase += (opening ? 230 + 450 * open : 680) * wobble / sampleRate; // il tono sale da 230 a 680 Hz e ci resta
+    if (phase >= 1) { phase--; wobble = 1 + (Math.random() - 0.5) * 0.1; } // vibrazioni irregolari = voce roca
+    const throat = 1 - 2 * phase + 0.4 * open * (Math.random() * 2 - 1); // ronzio + soffio d'aria
+
+    MOUTH.forEach(([shut, wide, width, gain], k) => {
+      const r = Math.exp(-Math.PI * width / sampleRate);
+      const angle = 2 * Math.PI * (shut + (wide - shut) * open) / sampleRate;
+      const v = (1 - r) * throat + 2 * r * Math.cos(angle) * last[k][0] - r * r * last[k][1];
+      last[k] = [v, last[k][0]];
+      y[i] += gain * v;
+    });
+    y[i] *= Math.min(1, t / 0.13, (1 - t) / 0.63); // attacco rapido, coda morbida
+    peak = Math.max(peak, Math.abs(y[i]));
+  }
+  return y.map(v => 0.55 * Math.tanh(1.3 * v / peak)); // satura un po', come una voce che grida; 0.55 = forte quanto le corde
+}
+
+if (typeof module !== 'undefined') module.exports = { NOTES, noteFor, crossing, matchHands, pluckSamples, barkSamples };

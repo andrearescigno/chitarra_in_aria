@@ -265,7 +265,7 @@ function strike(s, u, power, now) {
 // ---- Suono ----
 function play(s, n, power) {
   s.mute?.(); // una corda vera non può suonare due volte insieme
-  const samples = pluckSamples(n.freq, audio.sampleRate, 0.15 + 0.85 * power);
+  const samples = n.bark ? barkSamples(audio.sampleRate) : pluckSamples(n.freq, audio.sampleRate, 0.15 + 0.85 * power);
   const buffer = audio.createBuffer(1, samples.length, audio.sampleRate);
   buffer.copyToChannel(samples, 0);
   const source = new AudioBufferSourceNode(audio, { buffer });
